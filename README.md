@@ -19,6 +19,7 @@ The current build targets **Apple Silicon, macOS 14 or newer**. It is signed loc
 - Pin notes to keep them first in the list.
 - Move notes to Trash and restore them. There is deliberately no permanent deletion action in this first version.
 - Export an individual note to Markdown through the native macOS save dialog.
+- Import one or more Markdown files, or merge another Folio SQLite database without replacing existing notes. Exact duplicates are skipped.
 - Enter focus mode, view word/character counts, and browse the keyboard shortcuts with the sidebar help button.
 
 A new library includes six editable example notes. They are only added when the database is first created.
@@ -29,6 +30,7 @@ A new library includes six editable example notes. They are only added when the 
 | `⌘K` | Search |
 | `⌘E` | Toggle Write / Read |
 | `⌘⇧F` | Toggle focus mode |
+| `⌘⇧I` | Import Markdown or Folio database |
 | `⌘⇧S` | Export Markdown |
 | `⌘Q` | Quit |
 

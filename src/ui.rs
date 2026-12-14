@@ -210,12 +210,26 @@ impl Folio {
                             .child("A little space for you"),
                     )
                     .child(
-                        Self::tool("help", Glyph::Info, "Keyboard shortcuts").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                this.help = !this.help;
-                                cx.notify();
-                            }),
-                        ),
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                Self::tool(
+                                    "import",
+                                    Glyph::Import,
+                                    "Import Markdown or Folio database · ⌘⇧I",
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.import(cx))),
+                            )
+                            .child(
+                                Self::tool("help", Glyph::Info, "Keyboard shortcuts").on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.help = !this.help;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
                     ),
             )
     }
@@ -853,6 +867,7 @@ impl Folio {
                                 ("Find a note", "⌘ K"),
                                 ("Write / Read", "⌘ E"),
                                 ("Focus mode", "⌘ ⇧ F"),
+                                ("Import Markdown / database", "⌘ ⇧ I"),
                                 ("Export Markdown", "⌘ ⇧ S"),
                             ]
                             .into_iter()
@@ -901,6 +916,7 @@ impl Render for Folio {
                 this.focus.focus(window, cx);
                 cx.notify();
             }))
+            .on_action(cx.listener(|this, _: &ImportFiles, _, cx| this.import(cx)))
             .on_action(cx.listener(|this, _: &ExportNote, _, cx| this.export(cx)))
             .child(
                 div()

@@ -1,6 +1,6 @@
 use anyhow::{Context, Result};
 use chrono::Local;
-use rusqlite::{Connection, params};
+use rusqlite::{Connection, OpenFlags, params};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
@@ -45,6 +45,49 @@ pub struct Store {
     conn: Connection,
     pub path: PathBuf,
 }
+
+#[derive(Default, Debug, PartialEq, Eq)]
+pub struct ImportSummary {
+    pub imported: usize,
+    pub skipped: usize,
+}
+
+impl ImportSummary {
+    pub fn add(&mut self, other: Self) {
+        self.imported += other.imported;
+        self.skipped += other.skipped;
+    }
+}
+
+fn markdown_parts(path: &Path, source: &str) -> (String, String) {
+    let source = source.strip_prefix('\u{feff}').unwrap_or(source);
+    if let Some(first_line_end) = source.find('\n') {
+        let first = source[..first_line_end].trim_end_matches('\r');
+        if let Some(title) = first.strip_prefix("# ").map(str::trim)
+            && !title.is_empty()
+        {
+            return (
+                title.to_owned(),
+                source[first_line_end + 1..]
+                    .trim_start_matches(['\r', '\n'])
+                    .to_owned(),
+            );
+        }
+    } else if let Some(title) = source.strip_prefix("# ").map(str::trim)
+        && !title.is_empty()
+    {
+        return (title.to_owned(), String::new());
+    }
+
+    let title = path
+        .file_stem()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("Imported note")
+        .to_owned();
+    (title, source.to_owned())
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent() {
@@ -142,6 +185,128 @@ impl Store {
         self.conn.execute("UPDATE notes SET title=?,body=?,notebook=?,tags=?,pinned=?,trashed=?,updated=? WHERE id=?", params![note.title,note.body,note.notebook,note.tags,note.pinned,note.trashed,note.updated,note.id])?;
         Ok(())
     }
+
+    fn insert_imported_note(&self, note: &Note) -> Result<bool> {
+        self.conn.execute(
+            "INSERT OR IGNORE INTO notebooks(name) VALUES(?)",
+            [&note.notebook],
+        )?;
+        let exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM notes WHERE title=? AND body=? AND notebook=? AND tags=? AND pinned=? AND trashed=? AND updated=?)",
+            params![
+                note.title,
+                note.body,
+                note.notebook,
+                note.tags,
+                note.pinned,
+                note.trashed,
+                note.updated
+            ],
+            |row| row.get(0),
+        )?;
+        if exists {
+            return Ok(false);
+        }
+        self.conn.execute(
+            "INSERT INTO notes(title,body,notebook,tags,pinned,trashed,updated) VALUES(?,?,?,?,?,?,?)",
+            params![
+                note.title,
+                note.body,
+                note.notebook,
+                note.tags,
+                note.pinned,
+                note.trashed,
+                note.updated
+            ],
+        )?;
+        Ok(true)
+    }
+
+    pub fn import_markdown(&self, path: &Path) -> Result<ImportSummary> {
+        let source = std::fs::read_to_string(path)
+            .with_context(|| format!("Could not read {}", path.display()))?;
+        let (title, body) = markdown_parts(path, &source);
+        let updated = std::fs::metadata(path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+            .and_then(|duration| i64::try_from(duration.as_millis()).ok())
+            .unwrap_or_else(|| Local::now().timestamp_millis());
+        let note = Note {
+            id: 0,
+            title,
+            body,
+            notebook: "Imported".into(),
+            tags: "imported, markdown".into(),
+            pinned: false,
+            trashed: false,
+            updated,
+        };
+        let imported = self.insert_imported_note(&note)? as usize;
+        Ok(ImportSummary {
+            imported,
+            skipped: 1 - imported,
+        })
+    }
+
+    pub fn import_database(&self, path: &Path) -> Result<ImportSummary> {
+        let source = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("Could not open {}", path.display()))?;
+        let notebooks = source
+            .prepare("SELECT name FROM notebooks ORDER BY name")
+            .context("This is not a Folio database: the notebooks table is missing")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let notes = source
+            .prepare(
+                "SELECT id,title,body,notebook,tags,pinned,trashed,updated FROM notes ORDER BY id",
+            )
+            .context("This is not a Folio database: the notes table is missing or incompatible")?
+            .query_map([], |row| {
+                Ok(Note {
+                    id: row.get(0)?,
+                    title: row.get(1)?,
+                    body: row.get(2)?,
+                    notebook: row.get(3)?,
+                    tags: row.get(4)?,
+                    pinned: row.get(5)?,
+                    trashed: row.get(6)?,
+                    updated: row.get(7)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(source);
+
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<ImportSummary> {
+            for notebook in notebooks {
+                self.conn.execute(
+                    "INSERT OR IGNORE INTO notebooks(name) VALUES(?)",
+                    [notebook],
+                )?;
+            }
+            let mut summary = ImportSummary::default();
+            for note in notes {
+                if self.insert_imported_note(&note)? {
+                    summary.imported += 1;
+                } else {
+                    summary.skipped += 1;
+                }
+            }
+            Ok(summary)
+        })();
+        match result {
+            Ok(summary) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(summary)
+            }
+            Err(error) => {
+                self.conn.execute_batch("ROLLBACK")?;
+                Err(error)
+            }
+        }
+    }
+
     pub fn install_course(&self, lessons: &[crate::course::CourseNote]) -> Result<usize> {
         self.conn.execute_batch("BEGIN IMMEDIATE")?;
         let result = (|| -> Result<usize> {
@@ -314,6 +479,55 @@ mod tests {
         s.conn.execute("DELETE FROM notes", []).unwrap();
         assert!(s.notes().unwrap().is_empty());
         assert!(!s.notebooks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn markdown_import_uses_heading_or_filename() {
+        let path = Path::new("my-note.md");
+        assert_eq!(
+            markdown_parts(path, "# A title\n\nBody text\n"),
+            ("A title".into(), "Body text\n".into())
+        );
+        assert_eq!(
+            markdown_parts(path, "Body without a heading"),
+            ("my-note".into(), "Body without a heading".into())
+        );
+    }
+
+    #[test]
+    fn database_import_merges_and_skips_exact_duplicates() {
+        let path = std::env::temp_dir().join(format!(
+            "folio-import-test-{}-{}.sqlite",
+            std::process::id(),
+            Local::now().timestamp_nanos_opt().unwrap_or_default()
+        ));
+        {
+            let source = Store::open(&path).unwrap();
+            source.conn.execute("DELETE FROM notes", []).unwrap();
+            source.conn.execute("DELETE FROM notebooks", []).unwrap();
+            source.add_notebook("Transferred").unwrap();
+            let mut note = source.create("Transferred").unwrap();
+            note.title = "From another Mac".into();
+            note.body = "This should be merged safely.".into();
+            note.tags = "transfer".into();
+            source.save(&note).unwrap();
+        }
+
+        let destination = store();
+        let first = destination.import_database(&path).unwrap();
+        assert_eq!(first.imported, 1);
+        assert_eq!(first.skipped, 0);
+        let second = destination.import_database(&path).unwrap();
+        assert_eq!(second.imported, 0);
+        assert_eq!(second.skipped, 1);
+        assert!(
+            destination
+                .notes()
+                .unwrap()
+                .iter()
+                .any(|note| note.title == "From another Mac")
+        );
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]

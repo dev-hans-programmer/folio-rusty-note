@@ -12,7 +12,7 @@ use gpui_kit::component::{
 };
 use gpui_kit::{prelude::*, *};
 use std::path::PathBuf;
-use store::{Note, Store};
+use store::{ImportSummary, Note, Store};
 
 const INK: u32 = 0x303b35;
 const MUTED: u32 = 0x8a9088;
@@ -23,7 +23,15 @@ const SIDE: u32 = 0xf0f1eb;
 
 actions!(
     folio,
-    [NewNote, FindNote, ToggleRead, ToggleFocus, ExportNote, Quit]
+    [
+        NewNote,
+        FindNote,
+        ToggleRead,
+        ToggleFocus,
+        ImportFiles,
+        ExportNote,
+        Quit
+    ]
 );
 
 #[derive(Clone, PartialEq)]
@@ -367,6 +375,79 @@ impl Folio {
         })
         .detach();
     }
+
+    fn import_paths(&mut self, paths: &[PathBuf]) -> anyhow::Result<ImportSummary> {
+        let kinds = paths
+            .iter()
+            .map(|path| {
+                let extension = path
+                    .extension()
+                    .and_then(|extension| extension.to_str())
+                    .unwrap_or_default()
+                    .to_ascii_lowercase();
+                match extension.as_str() {
+                    "md" | "markdown" => Ok((path, false)),
+                    "sqlite" | "sqlite3" | "db" => Ok((path, true)),
+                    _ => anyhow::bail!(
+                        "{} is not supported. Choose Markdown or a Folio SQLite database.",
+                        path.display()
+                    ),
+                }
+            })
+            .collect::<anyhow::Result<Vec<_>>>()?;
+
+        let mut summary = ImportSummary::default();
+        for (path, is_database) in kinds {
+            let imported = if is_database {
+                self.store.import_database(path)?
+            } else {
+                self.store.import_markdown(path)?
+            };
+            summary.add(imported);
+        }
+        self.notes = self.store.notes()?;
+        self.notebooks = self.store.notebooks()?;
+        Ok(summary)
+    }
+
+    fn import(&mut self, cx: &mut Context<Self>) {
+        let receiver = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: true,
+            prompt: Some("Import".into()),
+        });
+        cx.spawn(async move |this, cx| match receiver.await {
+            Ok(Ok(Some(paths))) => {
+                let _ = this.update(cx, |this, cx| {
+                    match this.import_paths(&paths) {
+                        Ok(summary) => {
+                            this.error = None;
+                            this.status = Some(if summary.skipped == 0 {
+                                format!("Imported {} note(s)", summary.imported)
+                            } else {
+                                format!(
+                                    "Imported {} note(s); skipped {} duplicate(s)",
+                                    summary.imported, summary.skipped
+                                )
+                            });
+                            this.update_search(cx);
+                        }
+                        Err(error) => this.error = Some(format!("Import failed: {error}")),
+                    }
+                    cx.notify();
+                });
+            }
+            Ok(Ok(None)) => {}
+            _ => {
+                let _ = this.update(cx, |this, cx| {
+                    this.error = Some("Could not open the import dialog.".into());
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 fn date_short(ms: i64) -> String {
@@ -444,6 +525,7 @@ fn main() -> anyhow::Result<()> {
                 KeyBinding::new("cmd-k", FindNote, None),
                 KeyBinding::new("cmd-e", ToggleRead, None),
                 KeyBinding::new("cmd-shift-f", ToggleFocus, None),
+                KeyBinding::new("cmd-shift-i", ImportFiles, None),
                 KeyBinding::new("cmd-shift-s", ExportNote, None),
                 KeyBinding::new("cmd-q", Quit, None),
             ]);
@@ -452,6 +534,7 @@ fn main() -> anyhow::Result<()> {
                 Menu::new("Folio").items([
                     MenuItem::action("New Note", NewNote),
                     MenuItem::action("Find Note", FindNote),
+                    MenuItem::action("Import Markdown or Database…", ImportFiles),
                     MenuItem::separator(),
                     MenuItem::action("Quit Folio", Quit),
                 ]),
@@ -467,6 +550,7 @@ fn main() -> anyhow::Result<()> {
                 Menu::new("View").items([
                     MenuItem::action("Write / Read", ToggleRead),
                     MenuItem::action("Focus Mode", ToggleFocus),
+                    MenuItem::action("Import Markdown or Database…", ImportFiles),
                     MenuItem::action("Export Markdown…", ExportNote),
                 ]),
             ]);
