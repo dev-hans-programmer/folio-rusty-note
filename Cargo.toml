@@ -1,0 +1,22 @@
+[package]
+name = "note-rusty"
+version = "0.1.0"
+edition = "2024"
+description = "Folio — a quiet place for your thoughts, built with Rust and GPUI"
+license = "MIT"
+
+[dependencies]
+gpui-kit = "=0.7.1"
+rusqlite = { version = "0.37", features = ["bundled"] }
+chrono = "0.4"
+anyhow = "1"
+# Embed GPUI icons in debug bundles as well as release builds.
+rust-embed = { version = "8", features = ["debug-embed"] }
+
+[profile.dev]
+debug = 0
+
+[profile.release]
+strip = true
+lto = "thin"
+codegen-units = 16

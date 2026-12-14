@@ -1,0 +1,6 @@
+/target/
+/.tools/
+/work/
+/dist/
+.DS_Store
+*.sqlite*
